@@ -1,0 +1,9 @@
+data/*.zip
+data/*.csv.gz
+*_cache/
+*_files/
+*.tex
+*.log
+.Rhistory
+.DS_Store
+results.rds
