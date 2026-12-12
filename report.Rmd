@@ -1,0 +1,622 @@
+---
+title: "Education and Household Income in the United States, 2024: A Design-Based Analysis of the ACS PUMS"
+subtitle: "STAT 4750 Final Project, Project 4 (Socioeconomic Analysis Using ACS Data)"
+author: "Josiah Borges, Jakiah Choudhury, Thomas Ou, Allen Wang"
+date: "December 14, 2026"
+output:
+  pdf_document:
+    latex_engine: xelatex
+    number_sections: true
+    fig_caption: true
+fontsize: 11pt
+geometry: margin=1in
+header-includes:
+  - \usepackage{booktabs}
+  - \usepackage{longtable}
+  - \usepackage{array}
+  - \usepackage{float}
+  - \floatplacement{figure}{H}
+  - \usepackage{fvextra}
+  - \DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,breakanywhere,commandchars=\\\{\},fontsize=\small}
+params:
+  data_dir: "data"
+  build_extract: false
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE,
+                      fig.align = "center", fig.width = 6.5, fig.height = 3.6,
+                      dev = "png", dpi = 300)
+options(kableExtra.latex.load_packages = FALSE)   # LaTeX packages are listed in the header
+suppressPackageStartupMessages({
+  library(data.table); library(survey); library(ggplot2)
+  library(knitr); library(kableExtra); library(maps); library(scales)
+})
+options(survey.replicates.mse = TRUE)
+data_dir <- params$data_dir
+# formatting helpers for inline numbers
+d0  <- function(x) format(round(x), big.mark = ",", scientific = FALSE, trim = TRUE)
+pct <- function(x, k = 1) sprintf(paste0("%.", k, "f%%"), 100 * x)
+f2  <- function(x, k = 2) formatC(x, format = "f", digits = k, big.mark = ",")
+pv  <- function(p) ifelse(p < 1e-4, "< 0.0001", formatC(p, format = "g", digits = 2))
+```
+
+```{r build-extract, eval=params$build_extract}
+# ---- Run once: build the householder extract from the raw 2024 ACS 1-year PUMS ----
+# Inputs: csv_hus.zip and csv_pus.zip downloaded from
+# https://www2.census.gov/programs-surveys/acs/data/pums/2024/1-Year/
+# Output: data/acs2024_householders.csv.gz (one row per occupied housing unit)
+hcols <- c("SERIALNO", "REGION", "STATE", "TYPEHUGQ", "NP", "HINCP", "ADJINC",
+           "FHINCP", "WGTP", paste0("WGTP", 1:80))
+pcols <- c("SERIALNO", "RELSHIPP", "SCHL", "AGEP", "RAC1P", "HISP", "SEX",
+           "OCCP", "FSCHLP")
+read_zip <- function(zipfile, member, cols)
+  fread(cmd = sprintf("unzip -p '%s' %s", zipfile, member), select = cols,
+        colClasses = list(character = "SERIALNO"))
+hus <- rbindlist(lapply(c("psam_husa.csv", "psam_husb.csv"), function(m)
+  read_zip(file.path(data_dir, "csv_hus.zip"), m, hcols)))
+pus <- rbindlist(lapply(c("psam_pusa.csv", "psam_pusb.csv"), function(m)
+  read_zip(file.path(data_dir, "csv_pus.zip"), m, pcols)))[RELSHIPP == 20]
+counts <- data.table(hus_records = nrow(hus), gq = sum(hus$TYPEHUGQ != 1),
+                     housing_units = sum(hus$TYPEHUGQ == 1))
+hh <- merge(hus[TYPEHUGQ == 1 & NP >= 1], pus, by = "SERIALNO")   # occupied units
+hh[, income := as.numeric(HINCP) * ADJINC / 1e6]                  # 2024 dollars
+fwrite(hh, file.path(data_dir, "acs2024_householders.csv.gz"))
+fwrite(counts, file.path(data_dir, "record_counts.csv"))
+rm(hus, pus, hh); invisible(gc())
+```
+
+```{r load-data}
+# ---- Task 1: import, clean and recode ----
+hh <- fread(file.path(data_dir, "acs2024_householders.csv.gz"),
+            colClasses = list(character = "SERIALNO"))
+counts <- fread(file.path(data_dir, "record_counts.csv"))
+n_occupied <- nrow(hh)
+hh[, educ := factor(fcase(SCHL <= 15, "Less than HS", SCHL <= 17, "HS/GED",
+                          SCHL <= 20, "Some college/assoc", SCHL == 21, "Bachelor's",
+                          default = "Graduate/prof"),
+                    levels = c("HS/GED", "Less than HS", "Some college/assoc",
+                               "Bachelor's", "Graduate/prof"))]
+hh[, region := factor(REGION, 1:4, c("Northeast", "Midwest", "South", "West"))]
+hh[, race := factor(fcase(HISP != 1, "Hispanic", RAC1P == 1, "White", RAC1P == 2, "Black",
+                          RAC1P == 6, "Asian", default = "Other/multi"),
+                    levels = c("White", "Black", "Hispanic", "Asian", "Other/multi"))]
+hh[, sex := factor(SEX, 1:2, c("Male", "Female"))]
+occ_code <- suppressWarnings(as.integer(hh$OCCP))
+hh[, occ := factor(fcase(is.na(occ_code), "No occupation", occ_code <= 3550, "Mgmt/prof/STEM",
+                         occ_code <= 4655, "Service", occ_code <= 5940, "Sales/office",
+                         occ_code <= 7640, "Construction/maint",
+                         occ_code <= 9760, "Production/transport", default = "Military"),
+                   levels = c("Sales/office", "Mgmt/prof/STEM", "Service", "Construction/maint",
+                              "Production/transport", "Military", "No occupation"))]
+hh[, pos := income > 0]
+hh[, logy := ifelse(pos, log(pmax(income, 1)), NA_real_)]
+hh[, baplus := as.numeric(educ %in% c("Bachelor's", "Graduate/prof"))]
+hh[, imputed := FHINCP == 1 | FSCHLP == 1]
+n_under25 <- sum(hh$AGEP < 25)
+d25 <- hh[AGEP >= 25]; rm(hh, occ_code); invisible(gc())
+prep <- list(n25 = nrow(d25), N25 = sum(as.numeric(d25$WGTP)),
+             nonpos = sum(!d25$pos), neg = sum(d25$income < 0), zero = sum(d25$income == 0),
+             npos = sum(d25$pos), Npos = sum(as.numeric(d25$WGTP[d25$pos])),
+             imp_inc = mean(d25$FHINCP == 1), imp_edu = mean(d25$FSCHLP == 1),
+             imp_any = mean(d25$imputed), n_noimp_pos = sum(d25$pos & !d25$imputed))
+```
+
+```{r design}
+# ---- Task 3: survey design with the 80 successive-difference replicate weights ----
+# Strata and PSUs are not released in the PUMS, so variance comes from WGTP1-WGTP80.
+# Var(theta_hat) = (4/80) * sum_r (theta_r - theta_hat)^2  (mse = TRUE centres on the
+# full-sample estimate). Restricting to householders 25+ before building the design gives the
+# same estimates and SEs as subset() on the full design, because every replicate estimate is
+# recomputed within the domain; we build it on the 25+ rows only to save memory.
+rep_cols <- paste0("WGTP", 1:80)
+des25 <- svrepdesign(data = d25[, !rep_cols, with = FALSE], weights = ~WGTP,
+                     repweights = as.matrix(d25[, ..rep_cols]),
+                     type = "successive-difference", mse = TRUE)
+d25[, (rep_cols) := NULL]; invisible(gc())
+```
+
+```{r descriptives, cache=TRUE}
+# ---- Task 4: weighted descriptive statistics ----
+D <- list()
+D$mean   <- svymean(~income, des25, deff = TRUE)
+D$q      <- svyquantile(~income, des25, quantiles = c(.25, .5, .75), ci = TRUE)
+D$unw    <- c(mean = mean(d25$income), median = median(d25$income), sd = sd(d25$income))
+D$srs_se <- sd(d25$income) / sqrt(nrow(d25))
+lin <- svydesign(ids = ~1, weights = ~WGTP, data = d25[, .(income, educ, WGTP)])
+D$lin_mean <- svymean(~income, lin)
+D$lin_educ <- svyby(~income, ~educ, lin, svymean); rm(lin)
+D$educ_share <- svymean(~educ, des25)
+D$educ_mean  <- svyby(~income, ~educ, des25, svymean, deff = TRUE)
+D$educ_med   <- svyby(~income, ~educ, des25, svyquantile, quantiles = 0.5, ci = TRUE,
+                      keep.var = TRUE)
+D$educ_n      <- table(d25$educ)
+D$educ_unw    <- tapply(d25$income, d25$educ, mean)
+D$educ_srs_se <- tapply(d25$income, d25$educ, function(x) sd(x) / sqrt(length(x)))
+D$reg_mean  <- svyby(~income, ~region, des25, svymean)
+D$reg_med   <- svyby(~income, ~region, des25, svyquantile, quantiles = 0.5, ci = TRUE,
+                     keep.var = TRUE)
+D$reg_ba    <- svyby(~baplus, ~region, des25, svymean)
+D$reg_n     <- table(d25$region)
+D$er_mean   <- svyby(~income, ~educ + region, des25, svymean)
+D$er_med    <- svyby(~income, ~educ + region, des25, svyquantile, quantiles = 0.5, ci = TRUE,
+                     keep.var = TRUE)
+D$er_n      <- table(d25$educ, d25$region)
+D$st_med    <- svyby(~income, ~STATE, des25, svyquantile, quantiles = 0.5, ci = TRUE,
+                     keep.var = TRUE)
+D$st_ba     <- svyby(~baplus, ~STATE, des25, svymean)
+D$imp_educ  <- svyby(~I(as.numeric(FHINCP == 1)), ~educ, des25, svymean)
+invisible(gc())
+```
+
+```{r tests, cache=TRUE}
+# ---- Task 6: design-based hypothesis tests ----
+H <- list()
+H$chisq <- svychisq(~educ + region, des25, statistic = "F")        # Rao-Scott F
+m_anova <- svyglm(income ~ educ, design = des25)                     # survey ANOVA
+H$anova <- regTermTest(m_anova, ~educ, method = "Wald"); rm(m_anova)
+pair_test <- function(lo, hi) {
+  d <- subset(des25, educ %in% c(lo, hi))
+  d <- update(d, hi_grp = as.numeric(educ == hi))
+  out <- svyttest(income ~ hi_grp, d); rm(d); invisible(gc()); out
+}
+H$t_ba_hs   <- suppressWarnings(pair_test("HS/GED", "Bachelor's"))
+H$t_grad_ba <- suppressWarnings(pair_test("Bachelor's", "Graduate/prof"))
+H$t_hs_lths <- suppressWarnings(pair_test("Less than HS", "HS/GED"))
+H$t_sc_hs   <- suppressWarnings(pair_test("HS/GED", "Some college/assoc"))
+invisible(gc())
+```
+
+```{r models, cache=TRUE}
+# ---- Task 5: survey-weighted regression of log household income ----
+dpos <- subset(des25, pos)                    # domain: households with positive income
+fml <- list(
+  M1 = logy ~ educ,
+  M2 = logy ~ educ + AGEP + I(AGEP^2) + race + sex + region,
+  M3 = logy ~ educ + AGEP + I(AGEP^2) + race + sex + region + NP,
+  M4 = logy ~ educ + AGEP + I(AGEP^2) + race + sex + region + NP + occ)
+terms_list <- list(Education = ~educ, Age = ~AGEP + I(AGEP^2), `Race/ethnicity` = ~race,
+                   Sex = ~sex, Region = ~region, `Household size` = ~NP, Occupation = ~occ)
+fit_summary <- function(f, design) {
+  m <- suppressWarnings(svyglm(f, design = design))
+  tl <- attr(terms(f), "term.labels")
+  keep <- terms_list[sapply(terms_list, function(t) all(all.vars(t) %in% all.vars(f)))]
+  wald <- t(sapply(keep, function(t) {
+    w <- regTermTest(m, t, method = "Wald"); c(F = w$Ftest, df = w$df, ddf = w$ddf, p = w$p)
+  }))
+  out <- list(coef = summary(m)$coefficients, df_resid = m$df.residual, wald = wald)
+  rm(m); invisible(gc()); out
+}
+G <- lapply(fml, fit_summary, design = dpos)
+# Education x region interaction (advanced item: interaction term)
+m_int <- suppressWarnings(svyglm(logy ~ educ * region + AGEP + I(AGEP^2) + race + sex + NP,
+                                 design = dpos))
+w_int <- regTermTest(m_int, ~educ:region, method = "Wald")
+G$inter <- list(coef = summary(m_int)$coefficients,
+                wald = c(F = w_int$Ftest, df = w_int$df, ddf = w_int$ddf, p = w_int$p))
+rm(m_int); invisible(gc())
+# Sensitivity: drop households whose income or householder education was imputed
+G$noimp <- list(coef = summary(suppressWarnings(
+  svyglm(fml$M3, design = subset(dpos, !imputed))))$coefficients)
+rm(dpos); invisible(gc())
+```
+
+```{r importance, cache=TRUE}
+# ---- Which factors matter most: drop in weighted R^2 (instructor feedback) ----
+# Point estimates of svyglm equal weighted least squares with the full-sample weight, so the
+# weighted R^2 of each model and of each model with one block removed is computed with lm().
+dp <- d25[pos == TRUE]
+wr2 <- function(rhs) {
+  m <- lm(reformulate(rhs, "logy"), data = dp, weights = WGTP)
+  w <- dp$WGTP; y <- dp$logy
+  1 - sum(w * resid(m)^2) / sum(w * (y - weighted.mean(y, w))^2)
+}
+blocks <- list(Education = "educ", Age = c("AGEP", "I(AGEP^2)"), `Race/ethnicity` = "race",
+               Sex = "sex", Region = "region", `Household size` = "NP", Occupation = "occ")
+rhs3 <- c("educ", "AGEP", "I(AGEP^2)", "race", "sex", "region", "NP"); rhs4 <- c(rhs3, "occ")
+R2 <- list(M1 = wr2("educ"), M2 = wr2(setdiff(rhs3, "NP")), M3 = wr2(rhs3), M4 = wr2(rhs4))
+R2$drop3 <- sapply(blocks[-7], function(b) R2$M3 - wr2(setdiff(rhs3, b)))
+R2$drop4 <- sapply(blocks, function(b) R2$M4 - wr2(setdiff(rhs4, b)))
+R2$alone <- sapply(blocks, function(b) wr2(b))
+# residuals of model M3 for diagnostics (weighted random draw of 20,000 households)
+m3 <- lm(reformulate(rhs3, "logy"), data = dp, weights = WGTP)
+set.seed(4750); idx <- sample(nrow(dp), 20000, prob = dp$WGTP)
+DG <- data.table(fit = fitted(m3)[idx], res = resid(m3)[idx], age = dp$AGEP[idx],
+                 pres_age = resid(m3)[idx] + coef(m3)["AGEP"] * dp$AGEP[idx] +
+                   coef(m3)["I(AGEP^2)"] * dp$AGEP[idx]^2)
+rm(m3, dp); invisible(gc())
+```
+
+```{r derived}
+# ---- Numbers used in the text ----
+ed_lv <- c("Less than HS", "HS/GED", "Some college/assoc", "Bachelor's", "Graduate/prof")
+ed_lab <- c("Less than high school", "High school / GED", "Some college / associate",
+            "Bachelor's degree", "Graduate / professional")
+em <- D$educ_mean[ed_lv, ]; eq <- D$educ_med[ed_lv, ]
+share <- coef(D$educ_share)[paste0("educ", ed_lv)]
+share_se <- setNames(as.numeric(SE(D$educ_share)), names(coef(D$educ_share)))[paste0("educ", ed_lv)]
+n_ed <- as.numeric(D$educ_n[ed_lv])
+deff_ed <- em$DEff.income; neff_ed <- n_ed / deff_ed
+med <- setNames(eq$income, ed_lv); mn <- setNames(em$income, ed_lv)
+ov_mean <- coef(D$mean)[1]; ov_se <- SE(D$mean)[1]; ov_deff <- deff(D$mean)[1]
+ov_med <- D$q$income["0.5", "quantile"]; ov_med_se <- D$q$income["0.5", "se"]
+pct_eff <- function(b) 100 * (exp(b) - 1)
+cf <- function(model, term) G[[model]]$coef[term, "Estimate"]
+st_names <- data.table(STATE = c(1,2,4,5,6,8,9,10,11,12,13,15,16,17,18,19,20,21,22,23,24,25,26,27,
+                                 28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,44,45,46,47,48,49,
+                                 50,51,53,54,55,56),
+  name = c(state.name[1:8], "District of Columbia", state.name[9:50]))  # FIPS order = alphabetical
+st <- merge(data.table(STATE = D$st_med$STATE, med = D$st_med$income, med_se = D$st_med$se.income),
+            data.table(STATE = D$st_ba$STATE, ba = D$st_ba$baplus), by = "STATE")
+st <- merge(st, st_names, by = "STATE")
+st_cor <- cov.wt(st[, .(med, ba)], cor = TRUE)$cor[1, 2]
+top <- st[order(-med)][1:3]; bot <- st[order(med)][1:3]
+ba_prem <- function(r) {                # bachelor's premium over HS/GED by region (model M3 + interaction)
+  b <- G$inter$coef; base <- b["educBachelor's", "Estimate"]
+  add <- if (r == "Northeast") 0 else b[paste0("educBachelor's:region", r), "Estimate"]
+  pct_eff(base + add)
+}
+prem_r <- sapply(c("Northeast", "Midwest", "South", "West"), ba_prem)
+occ_share <- 1 - pct_eff(cf("M4", "educBachelor's")) / pct_eff(cf("M3", "educBachelor's"))
+min_cell <- which(D$er_n == min(D$er_n), arr.ind = TRUE)[1, ]
+mean_over_med <- min(mn / med - 1)
+```
+
+# Introduction
+
+How much more do households headed by college graduates earn than other households, and does that gap hold once we account for who those householders are and where they live? Many education policies, from Pell Grants to free community college proposals, rest on the premise that more schooling raises household living standards. The Census Bureau reports that in 2024 households headed by someone with at least a bachelor's degree had a median income of \$132,700, about 2.3 times the median of households headed by a high school graduate (\$58,920), and that the high-school-only median has barely changed in real terms since 2004 (Scherer and King, 2025). The Bureau of Labor Statistics reports a similar gap for individual workers: median weekly earnings of \$770 without a high school diploma and \$1,578 with a bachelor's degree (BLS, 2025). These are raw comparisons. Degree holders also differ in age, household composition, race and ethnicity, sex and region, so part of the gap may come from those differences.
+
+**Target population.** All occupied households in the 50 states and the District of Columbia in 2024 whose householder is age 25 or older. We use 25 as the cutoff because most people have finished school by then, and the Census Bureau uses the same cutoff in its income-by-education tables.
+
+**Research questions.**
+
+1. How does household income (mean and median) differ across the householder's education level, nationally and within each Census region, and how does it vary across states?
+2. Does the education–income relationship remain after controlling for age, race/ethnicity, sex, region and household size, and which of these factors is most strongly associated with household income?
+
+These follow the tasks of Project 4 and the questions in our proposal. Following the instructor's feedback on the proposal, we (i) add household size to every adjusted model, because larger households have more potential earners and are distributed unevenly across education groups, and (ii) rank the factors by how much each one lowers $R^2$ when it is removed, not by Wald $F$ statistics, which measure evidence against a null rather than effect size. Our results describe associations in the population, not causal effects of schooling.
+
+# Data and sampling design
+
+## The American Community Survey
+
+The American Community Survey (ACS) is the Census Bureau's continuous survey of housing units and group-quarters residents in the 50 states, the District of Columbia and Puerto Rico. Its sampling frame is the Master Address File, the Bureau's list of residential addresses, updated twice a year. Each year the ACS selects about 3.5 million housing-unit addresses and about 150,000 group-quarters residents (U.S. Census Bureau, 2025b).
+
+**Stratification.** Every block in the country is assigned to one of several sampling strata according to the size of the smallest governmental unit (county, place, school district or tribal area) that contains it and the number of addresses in the block. Small governmental units are sampled at much higher rates than large ones, so that every county, every small town and every reservation receives enough sample for five-year estimates. Within each county, addresses are then sorted geographically and selected systematically, which spreads the sample across the whole county. This is how the ACS ensures representation across geographic areas: every county is its own set of strata, and small areas are oversampled rather than left to chance.
+
+**Multiple phases and clustering.** Sampled addresses receive internet and mail requests first. Addresses that do not respond are subsampled (between about one in three and two in three, depending on the area's expected response) for in-person or telephone follow-up (CAPI), which adds a second phase of selection with its own weight factor. Every person in a sampled housing unit is interviewed, so people are clustered within households; for our household-level outcome, each household is one unit.
+
+**Weighting.** The housing-unit weight starts from the inverse of the selection probability, is multiplied by the CAPI subsampling factor, is adjusted for non-interviews within weighting areas, and is calibrated so that weighted counts match the Bureau's official housing-unit and population estimates by county and demographic group (U.S. Census Bureau, 2024). The Public Use Microdata Sample (PUMS) is a subsample of about two thirds of the full ACS responses, or roughly 1% of U.S. households, released with its own full-sample and replicate weights.
+
+## Data acquisition and preparation (Task 1)
+
+We downloaded the national 2024 ACS 1-year PUMS housing files (`psam_husa.csv`, `psam_husb.csv`) and person files (`psam_pusa.csv`, `psam_pusb.csv`) from the Census Bureau and imported them with `data.table::fread()`, keeping only the variables we use. Table 1 shows how the analytic sample was formed.
+
+```{r tab-flow}
+flow <- data.frame(
+  Step = c("Housing-unit and group-quarters records in the PUMS",
+           "Drop group-quarters records (TYPEHUGQ != 1)",
+           "Drop vacant housing units (NP = 0)",
+           "Occupied housing units, merged to the householder (RELSHIPP = 20)",
+           "Drop householders under age 25 (domain restriction)",
+           "Analytic sample: householders 25+",
+           "  of which household income > 0 (log-income models)"),
+  Records = c(d0(counts$hus_records), paste0("-", d0(counts$gq)),
+              paste0("-", d0(counts$housing_units - n_occupied)), d0(n_occupied),
+              paste0("-", d0(n_under25)), d0(prep$n25), d0(prep$npos)),
+  `Weighted households` = c("", "", "", "", "", d0(prep$N25), d0(prep$Npos)),
+  check.names = FALSE)
+kable(flow, format = "latex", booktabs = TRUE, row.names = FALSE, longtable = FALSE, align = "lrr",
+      caption = "Formation of the analytic sample from the 2024 ACS 1-year PUMS.") |>
+  kable_styling(latex_options = "HOLD_position", font_size = 9)
+```
+
+**Variables.** The outcome is household income in the past 12 months (`HINCP`), converted to 2024 dollars with the adjustment factor (`income = HINCP` $\times$ `ADJINC / 1,000,000`). Education is the householder's highest grade completed (`SCHL`), grouped as less than high school (codes 1–15), high school or GED (16–17), some college or associate degree (18–20), bachelor's (21) and graduate or professional degree (22–24). Covariates are the householder's age (`AGEP`), race/ethnicity (Hispanic of any race from `HISP`, then non-Hispanic White, Black, Asian and other or multiracial from `RAC1P`), sex (`SEX`), Census region (`REGION`), household size (`NP`) and broad occupation group from the four-digit occupation code (`OCCP`; householders with no occupation in the last five years form their own group).
+
+**Missing values and recoding.** The PUMS has no blank values for our variables: the Census Bureau imputes item non-response before release (hot-deck allocation) and marks it with allocation flags. Of householders 25+, `r pct(prep$imp_inc)` have an imputed household income (`FHINCP = 1`), `r pct(prep$imp_edu)` have imputed education (`FSCHLP = 1`), and `r pct(prep$imp_any)` have at least one of the two. Income imputation is far more common among less-educated householders (Section 5.5), so we keep the flags and test whether our conclusions depend on imputed values. `OCCP` is blank by design for people without recent work; we code them as a separate group rather than dropping them. Household income can be zero or negative (business or rental losses): `r d0(prep$zero)` households report zero income and `r d0(prep$neg)` report a loss. These stay in all dollar-scale estimates and are excluded only from the log-income regressions, which describe the `r pct(prep$Npos / prep$N25)` of weighted households with positive income.
+
+**Design variables.** Because our outcome is measured at the household level, we use the household weight `WGTP` and its 80 replicate weights `WGTP1`–`WGTP80`, not the person weights. Strata and primary sampling units are not released in the PUMS, for confidentiality; their effect on variance is carried by the replicate weights. There is no finite population correction: the PUMS samples about 1% of households, and the successive-difference replication formula has no FPC term.
+
+## Sample size and precision
+
+With `r d0(prep$n25)` households, the overall weighted mean income of \$`r d0(ov_mean)` has a replicate standard error of only \$`r d0(ov_se)` (95% margin of error $\pm$\$`r d0(1.96 * ov_se)`). Table 2 in Section 4 shows that every education group has an effective sample size above `r d0(floor(min(neff_ed) / 1000) * 1000)` and a margin of error below 1% of its mean; the smallest education $\times$ region cell (`r rownames(D$er_n)[min_cell[1]]` in the `r colnames(D$er_n)[min_cell[2]]`) still has `r d0(min(D$er_n))` households. With so large a sample almost any difference is statistically significant, so we focus on the size of differences and their confidence intervals.
+
+# Methods
+
+## Survey design specification in R (Task 3)
+
+We declare the design with `svrepdesign()` from the `survey` package:
+
+```r
+des25 <- svrepdesign(data = d25, weights = ~WGTP, repweights = "WGTP[0-9]+",
+                     type = "successive-difference", mse = TRUE)
+```
+
+The ACS uses successive-difference replication (SDR). Each of the 80 replicate weights perturbs the full-sample weight by factors of 0.29, 1 or 1.71 that follow a Hadamard matrix applied to pairs of neighbouring addresses in the sort order used for systematic sampling. Re-estimating a statistic $\hat\theta$ with each replicate weight gives $\hat\theta_1,\dots,\hat\theta_{80}$, and the variance estimate is
+$$\widehat{\mathrm{Var}}(\hat\theta) = \frac{4}{80}\sum_{r=1}^{80}\left(\hat\theta_r - \hat\theta\right)^2 .$$
+Because each replicate repeats every step of weighting, including non-response adjustment and calibration, this variance reflects the stratification, the systematic selection, the CAPI subsampling and the calibration, none of which we could reproduce from the public file. Replication also works for non-smooth statistics such as medians, where Taylor linearization needs extra approximations. The design has 80 replicates, so design-based tests use about 80 minus the number of model parameters as denominator degrees of freedom, even though $n$ is over a million.
+
+**Domain estimation.** Householders 25+ are a domain, not a separate sample. For a replicate-weight design, restricting the rows first and calling `subset()` on the full design give identical estimates and standard errors, because each replicate estimate is recomputed within the domain. We restrict first only to save memory; we verified that both give the same overall mean and SE. Medians come from `svyquantile()` with replicate-based confidence intervals.
+
+**Large sample and geographic scope.** The very large $n$ means standard errors are tiny and nearly every test rejects its null; we therefore report effect sizes and use $R^2$ to judge importance. The national scope also means region and state must be modelled or stratified on, since income levels and education mixes differ widely across the country.
+
+## Estimation and models
+
+We estimate means, medians and shares with `svymean()`, `svyquantile()` and `svyby()`, and compare the education mix across regions with the Rao–Scott corrected test `svychisq()`. For Task 6 we fit `svyglm(income ~ educ)` and test all education contrasts jointly with a design-based Wald $F$ test (`regTermTest()`, a survey analogue of one-way ANOVA), and compare adjacent education groups with `svyttest()`.
+
+For Task 5 we fit four survey-weighted linear models of log household income:
+
+* **M1:** education only;
+* **M2:** M1 + age, age$^2$, race/ethnicity, sex and region (the model in our proposal);
+* **M3:** M2 + household size (instructor feedback); this is our main model;
+* **M4:** M3 + occupation group (Project 4's task list includes occupation).
+
+We model log income because income is strongly right-skewed (every education group's mean exceeds its median by at least `r pct(mean_over_med, 0)`), and because a coefficient $\beta$ on the log scale gives a percentage difference, $100(e^\beta - 1)\%$, that is comparable across regions with different price levels. Age enters as a quadratic because income rises and then falls over the life cycle (checked in Section 5.4). High school/GED is the reference education group.
+
+**Relative importance.** For each factor we refit the model without it and record the drop in weighted $R^2$, $R^2_{\text{full}} - R^2_{\text{without}}$, computed with the full-sample weight. This is the share of variation in log income that only that factor explains. The point estimates of `svyglm()` equal weighted least squares with `WGTP`, so these $R^2$ values describe the population fit; replicate weights are not needed for a descriptive measure of fit.
+
+# Results
+
+## Descriptive analysis (Task 4)
+
+```{r tab-educ}
+tab2 <- data.frame(
+  Education = ed_lab,
+  n = d0(n_ed),
+  `Unwtd %` = pct(as.numeric(prop.table(D$educ_n)[ed_lv])),
+  `Wtd % (SE)` = sprintf("%s (%.2f)", pct(share), 100 * share_se),
+  `Mean (SE)` = sprintf("$%s (%s)", d0(em$income), d0(em$se)),
+  `Median (SE)` = sprintf("$%s (%s)", d0(eq$income), d0(eq$se.income)),
+  DEFF = f2(deff_ed), `Eff. n` = d0(neff_ed), check.names = FALSE)
+tab2 <- rbind(tab2, data.frame(Education = "All householders 25+", n = d0(prep$n25),
+  `Unwtd %` = "100%", `Wtd % (SE)` = "100%",
+  `Mean (SE)` = sprintf("$%s (%s)", d0(ov_mean), d0(ov_se)),
+  `Median (SE)` = sprintf("$%s (%s)", d0(ov_med), d0(ov_med_se)),
+  DEFF = f2(ov_deff), `Eff. n` = d0(prep$n25 / ov_deff), check.names = FALSE))
+kable(tab2, format = "latex", booktabs = TRUE, row.names = FALSE, longtable = FALSE, align = "lrrrrrrr",
+      caption = "Education of householders 25+ and household income (2024 dollars), survey-weighted with replicate SEs. Unwtd/Wtd % are the unweighted and weighted shares of householders; DEFF is the design effect of the mean; Eff. n = n / DEFF.") |>
+  kable_styling(latex_options = c("HOLD_position", "scale_down"), font_size = 9) |>
+  row_spec(5, hline_after = TRUE)
+```
+
+Income rises at every step of education (Table 2). The median household headed by a bachelor's-degree holder has \$`r d0(med["Bachelor's"])`, `r f2(med["Bachelor's"] / med["HS/GED"])` times the high school/GED median of \$`r d0(med["HS/GED"])`, and the graduate/professional median (\$`r d0(med["Graduate/prof"])`) is `r f2(med["Graduate/prof"] / med["HS/GED"])` times as high. Households headed by someone without a high school diploma have a median of \$`r d0(med["Less than HS"])`. Our HS/GED median is close to the Census Bureau's CPS-based figure of \$58,920 for the same group (Scherer and King, 2025), which is reassuring given the two surveys' different income questions. Every mean exceeds its median by at least `r pct(mean_over_med, 0)`, a sign of the long right tail. Weighting raises the share of householders without a diploma from `r pct(as.numeric(prop.table(D$educ_n)["Less than HS"]))` unweighted to `r pct(share[1])`: these households are under-represented among respondents, and the weights restore them.
+
+```{r fig-educ, fig.height=3.2, fig.cap="Mean and median household income by householder education, householders 25+, 2024. Points are survey-weighted estimates; bars are 95% replicate confidence intervals (most are narrower than the point)."}
+fe <- rbind(data.table(educ = ed_lab, stat = "Mean", est = em$income,
+                       lo = em$income - 1.96 * em$se, hi = em$income + 1.96 * em$se),
+            data.table(educ = ed_lab, stat = "Median", est = eq$income,
+                       lo = eq$income - 1.96 * eq$se.income, hi = eq$income + 1.96 * eq$se.income))
+fe[, educ := factor(educ, levels = ed_lab)]
+ggplot(fe, aes(educ, est, shape = stat, colour = stat)) +
+  geom_pointrange(aes(ymin = lo, ymax = hi), position = position_dodge(width = 0.4), size = 0.35) +
+  scale_y_continuous("Household income (2024 $)", labels = label_dollar(scale = 1e-3, suffix = "k"),
+                     limits = c(0, NA), expand = expansion(mult = c(0, 0.05))) +
+  scale_colour_manual(NULL, values = c(Mean = "#1f4e79", Median = "#c55a11")) +
+  scale_shape_manual(NULL, values = c(Mean = 16, Median = 17)) +
+  scale_x_discrete(NULL, labels = label_wrap(14)) +
+  theme_minimal(base_size = 10) + theme(legend.position = "top", panel.grid.minor = element_blank())
+```
+
+```{r tab-region}
+rg <- c("Northeast", "Midwest", "South", "West")
+rm_ <- D$reg_mean[rg, ]; rq <- D$reg_med[rg, ]; rb <- D$reg_ba[rg, ]
+ratio_r <- sapply(rg, function(r) {
+  x <- D$er_med[D$er_med$region == r, ]; x$income[x$educ == "Bachelor's"] / x$income[x$educ == "HS/GED"] })
+tab3 <- data.frame(Region = rg, n = d0(as.numeric(D$reg_n[rg])),
+  `Mean income (SE)` = sprintf("$%s (%s)", d0(rm_$income), d0(rm_$se)),
+  `Median income (SE)` = sprintf("$%s (%s)", d0(rq$income), d0(rq$se.income)),
+  `Bachelor's or higher (SE)` = sprintf("%s (%.2f)", pct(rb$baplus), 100 * rb$se),
+  `BA / HS median ratio` = f2(ratio_r), check.names = FALSE)
+kable(tab3, format = "latex", booktabs = TRUE, row.names = FALSE, longtable = FALSE, align = "lrrrrr",
+      caption = "Household income and education by Census region, householders 25+, 2024.") |>
+  kable_styling(latex_options = "HOLD_position", font_size = 9)
+```
+
+**Regional differences.** The Northeast and West have the highest incomes and the Midwest and South the lowest (Table 3): the West's median (\$`r d0(rq$income[4])`) exceeds the South's (\$`r d0(rq$income[3])`) by `r pct(rq$income[4] / rq$income[3] - 1, 0)`. The regions also differ in education: `r pct(rb$baplus[1])` of Northeast householders hold at least a bachelor's degree against `r pct(rb$baplus[3])` in the South and `r pct(rb$baplus[2])` in the Midwest. The Rao–Scott test rejects independence of education and region ($F$ = `r f2(H$chisq$statistic, 1)` on `r f2(H$chisq$parameter[1], 1)` and `r f2(H$chisq$parameter[2], 1)` df, $p$ `r pv(H$chisq$p.value)`). The education gradient appears in every region (Figure 2), but its size differs: the bachelor's-to-HS median ratio is largest in the `r rg[which.max(ratio_r)]` (`r f2(max(ratio_r))`) and smallest in the `r rg[which.min(ratio_r)]` (`r f2(min(ratio_r))`), where incomes without a degree are highest.
+
+```{r fig-region, fig.height=3.4, fig.cap="Median household income by householder education within each Census region, 2024 (95% replicate confidence intervals). Each region has at least 15,000 households in every education group."}
+er <- as.data.table(D$er_med)
+er[, educ := factor(ed_lab[match(educ, ed_lv)], levels = ed_lab)]
+er[, region := factor(region, levels = rg)]
+ggplot(er, aes(educ, income, colour = region, shape = region, group = region)) +
+  geom_line(linewidth = 0.4, alpha = 0.6) +
+  geom_pointrange(aes(ymin = income - 1.96 * se.income, ymax = income + 1.96 * se.income), size = 0.3) +
+  scale_y_continuous("Median household income (2024 $)", labels = label_dollar(scale = 1e-3, suffix = "k"),
+                     limits = c(0, NA), expand = expansion(mult = c(0, 0.05))) +
+  scale_colour_manual(NULL, values = c("#1f4e79", "#7f7f7f", "#c55a11", "#2e8b57")) +
+  scale_shape_manual(NULL, values = c(16, 15, 17, 18)) +
+  scale_x_discrete(NULL, labels = label_wrap(14)) +
+  theme_minimal(base_size = 10) + theme(legend.position = "top", panel.grid.minor = element_blank())
+```
+
+**State-level variation.** Figure 3 maps the weighted median household income by state alongside the share of householders with a bachelor's degree or more. State medians range from \$`r d0(min(st$med))` (`r bot$name[1]`) to \$`r d0(max(st$med))` (`r top$name[1]`); the next highest are `r top$name[2]` and `r top$name[3]`, and the lowest after `r bot$name[1]` are `r bot$name[2]` and `r bot$name[3]`. Across the 51 states the median income and the bachelor's share are strongly correlated ($r$ = `r f2(st_cor)`, unweighted across states): the high-income Northeast corridor and West Coast are also the most educated, and the lower-income South-Central states are the least. This geographic overlap is one reason region and education must be modelled together.
+
+```{r fig-map, fig.height=5.4, fig.cap="Median household income (top) and share of householders with a bachelor's degree or higher (bottom) by state, householders 25+, 2024. Alaska, Hawaii and the District of Columbia are not drawn; their values are in the text and the appendix table."}
+smap <- as.data.table(map_data("state"))
+fips <- as.data.table(maps::state.fips)[, .(STATE = fips, region = sub(":.*", "", polyname))]
+fips <- unique(fips)
+smap <- merge(smap, fips, by = "region", allow.cartesian = TRUE)
+smap <- merge(smap, st[, .(STATE, med, ba)], by = "STATE")
+setorder(smap, group, order)
+mk_map <- function(v, ttl, lab) ggplot(smap, aes(long, lat, group = group, fill = .data[[v]])) +
+  geom_polygon(colour = "white", linewidth = 0.15) + coord_quickmap() +
+  scale_fill_viridis_c(ttl, labels = lab, option = "viridis") +
+  theme_void(base_size = 9) + theme(legend.position = "right", legend.key.height = unit(0.5, "cm"))
+gridExtra_ok <- requireNamespace("gridExtra", quietly = TRUE)
+p1 <- mk_map("med", "Median\nincome", label_dollar(scale = 1e-3, suffix = "k"))
+p2 <- mk_map("ba", "Bachelor's\nor higher", label_percent(accuracy = 1))
+if (gridExtra_ok) gridExtra::grid.arrange(p1, p2, ncol = 1) else { print(p1); print(p2) }
+```
+
+Alaska's median is \$`r d0(st[name == "Alaska", med])`, Hawaii's \$`r d0(st[name == "Hawaii", med])` and the District of Columbia's \$`r d0(st[name == "District of Columbia", med])` (the highest of all, with `r pct(st[name == "District of Columbia", ba])` of householders holding a bachelor's degree or more).
+
+## Hypothesis testing (Task 6)
+
+**No difference across education groups.** The design-based Wald test of $H_0$: all five education groups have the same mean household income rejects decisively ($F$ = `r d0(H$anova$Ftest)` on `r H$anova$df` and `r H$anova$ddf` df, $p$ `r pv(H$anova$p)`). The denominator degrees of freedom come from the 80 replicates, not from $n$. Table 4 reports design-based $t$ tests of adjacent groups. Every step is significant; the largest is the step from high school to a bachelor's degree, an estimated \$`r d0(H$t_ba_hs$estimate)` per year in mean household income (95% CI \$`r d0(H$t_ba_hs$conf.int[1])` to \$`r d0(H$t_ba_hs$conf.int[2])`).
+
+```{r tab-tests}
+tt <- list(`HS/GED vs. less than HS` = H$t_hs_lths, `Some college vs. HS/GED` = H$t_sc_hs,
+           `Bachelor's vs. HS/GED` = H$t_ba_hs, `Graduate vs. bachelor's` = H$t_grad_ba)
+tab4 <- data.frame(Comparison = names(tt),
+  `Difference in mean` = sapply(tt, function(x) paste0("$", d0(x$estimate))),
+  `95% CI` = sapply(tt, function(x) sprintf("($%s, $%s)", d0(x$conf.int[1]), d0(x$conf.int[2]))),
+  t = sapply(tt, function(x) f2(x$statistic, 1)), df = sapply(tt, function(x) x$parameter),
+  p = sapply(tt, function(x) pv(x$p.value)), check.names = FALSE, row.names = NULL)
+kable(tab4, format = "latex", booktabs = TRUE, row.names = FALSE, longtable = FALSE, align = "lrrrrr",
+      caption = "Design-based t tests of mean household income between adjacent education groups (svyttest, replicate weights).") |>
+  kable_styling(latex_options = "HOLD_position", font_size = 9)
+```
+
+## Regression analysis (Task 5)
+
+```{r tab-reg}
+rows <- c("educLess than HS", "educSome college/assoc", "educBachelor's", "educGraduate/prof",
+          "AGEP", "I(AGEP^2)", "raceBlack", "raceHispanic", "raceAsian", "raceOther/multi",
+          "sexFemale", "regionMidwest", "regionSouth", "regionWest", "NP")
+labs <- c("Less than high school", "Some college / associate", "Bachelor's degree",
+          "Graduate / professional", "Age (years)", "Age squared", "Black (vs. White)",
+          "Hispanic (vs. White)", "Asian (vs. White)", "Other / multiracial (vs. White)",
+          "Female householder", "Midwest (vs. Northeast)", "South (vs. Northeast)",
+          "West (vs. Northeast)", "Household size (persons)")
+cell <- function(m, r) {
+  x <- G[[m]]$coef; if (!r %in% rownames(x)) return("")
+  if (r == "I(AGEP^2)") return(sprintf("%.5f (%.6f)", x[r, 1], x[r, 2]))
+  sprintf("%.3f (%.3f)", x[r, 1], x[r, 2])
+}
+tab5 <- data.frame(Term = labs, sapply(c("M1", "M2", "M3", "M4"), function(m) sapply(rows, cell, m = m)),
+                   check.names = FALSE, row.names = NULL)
+tab5 <- rbind(tab5, data.frame(Term = c("Occupation group (6 terms)", "Weighted R-squared"),
+  M1 = c("", f2(R2$M1, 3)), M2 = c("", f2(R2$M2, 3)), M3 = c("", f2(R2$M3, 3)),
+  M4 = c("yes", f2(R2$M4, 3))))
+kable(tab5, format = "latex", booktabs = TRUE, row.names = FALSE, longtable = FALSE, align = "lrrrr",
+      caption = sprintf("Survey-weighted regressions of log household income, householders 25+ with positive income (n = %s). Coefficients with replicate standard errors in parentheses; reference groups are HS/GED, non-Hispanic White, male householder and Northeast. All coefficients have p < 0.001.", d0(prep$npos))) |>
+  kable_styling(latex_options = c("HOLD_position", "scale_down"), font_size = 8) |>
+  row_spec(c(4, 15), hline_after = TRUE)
+```
+
+Table 5 shows the four models. In the unadjusted model M1, households headed by a bachelor's-degree holder have `r f2(pct_eff(cf("M1", "educBachelor's")), 0)`% higher income than HS/GED households, and graduate-degree households `r f2(pct_eff(cf("M1", "educGraduate/prof")), 0)`% higher. Adding age, race/ethnicity, sex and region (M2) shrinks the bachelor's premium to `r f2(pct_eff(cf("M2", "educBachelor's")), 0)`%: part of the raw gap reflects the fact that degree holders are more often in their peak earning years, White or Asian, and living in the Northeast or West.
+
+**Household size as a confounder.** Adding household size (M3) changes the education estimates, as the instructor anticipated. Each additional household member is associated with `r f2(pct_eff(cf("M3", "NP")), 0)`% higher household income, and household size differs across education groups, so leaving it out biases the education coefficients. With household size controlled, the bachelor's premium rises to `r f2(pct_eff(cf("M3", "educBachelor's")), 0)`% and the gap for householders without a diploma widens from `r f2(pct_eff(cf("M2", "educLess than HS")), 0)`% to `r f2(pct_eff(cf("M3", "educLess than HS")), 0)`%: households without a diploma are larger on average, and their extra members had been offsetting part of their income gap. Household size is also partly an outcome of other choices (more adults can mean more earners), so we read its coefficient as an adjustment, not a causal effect.
+
+**Other factors (M3).** Holding the rest fixed, Black-headed households have `r f2(-pct_eff(cf("M3", "raceBlack")), 0)`% lower income than White-headed households and Hispanic-headed households `r f2(-pct_eff(cf("M3", "raceHispanic")), 0)`% lower; female-headed households have `r f2(-pct_eff(cf("M3", "sexFemale")), 0)`% lower income than male-headed households; and income peaks at about age `r f2(-cf("M3", "AGEP") / (2 * cf("M3", "I(AGEP^2)")), 0)`. Adding occupation (M4) lowers the bachelor's premium to `r f2(pct_eff(cf("M4", "educBachelor's")), 0)`%, because much of the return to a degree works through access to managerial and professional jobs. All block-wise Wald tests reject zero (for education in M3, $F$ = `r d0(G$M3$wald["Education", "F"])` on `r G$M3$wald["Education", "df"]` and `r G$M3$wald["Education", "ddf"]` df), which is expected with this sample size and is why we rank factors by $R^2$ instead.
+
+```{r tab-r2}
+r2tab <- data.frame(Factor = names(blocks),
+  `Alone` = f2(R2$alone, 3),
+  `Drop from M3` = c(f2(R2$drop3, 3), ""),
+  `Rank (M3)` = c(rank(-R2$drop3), ""),
+  `Drop from M4` = f2(R2$drop4, 3),
+  `Rank (M4)` = rank(-R2$drop4), check.names = FALSE, row.names = NULL)
+kable(r2tab, format = "latex", booktabs = TRUE, row.names = FALSE, longtable = FALSE, align = "lrrrrr",
+      caption = sprintf("Relative importance of each factor for log household income: weighted R-squared of the factor alone, and the drop in weighted R-squared when it is removed from model M3 (full R-squared %.3f) or M4 (%.3f).", R2$M3, R2$M4)) |>
+  kable_styling(latex_options = "HOLD_position", font_size = 9)
+```
+
+**Which factors matter most?** Table 6 answers the second half of research question 2. In our main model M3, removing education lowers $R^2$ by `r f2(R2$drop3["Education"], 3)`, more than any other factor; household size comes second (`r f2(R2$drop3["Household size"], 3)`), and race/ethnicity, age, sex and region each add only `r f2(min(R2$drop3), 3)`–`r f2(sort(R2$drop3, decreasing = TRUE)[3], 3)`. So education is the factor most strongly associated with household income, and our proposal's conclusion stands, now on an effect-size basis. Two qualifications follow from the table. First, age, which had a Wald $F$ almost as large as education's in our proposal, explains little variation uniquely once the other factors are in the model, an example of why $F$ statistics should not be used to rank importance. Second, once occupation is added (M4), household size has the largest unique contribution and education's falls to `r f2(R2$drop4["Education"], 3)`, because education and occupation share much of the same variation: a degree is associated with higher income largely through the jobs it leads to.
+
+# Advanced survey depth
+
+## Comparison with a naive simple random sample
+
+```{r tab-srs}
+srs_tab <- data.frame(
+  Estimate = c("Mean income, all householders 25+", paste("Mean income,", ed_lab)),
+  `Naive SRS: estimate (SE)` = c(sprintf("$%s ($%s)", d0(D$unw["mean"]), d0(D$srs_se)),
+    sprintf("$%s ($%s)", d0(D$educ_unw[ed_lv]), d0(D$educ_srs_se[ed_lv]))),
+  `Weights only, linearized (SE)` = c(sprintf("$%s ($%s)", d0(coef(D$lin_mean)), d0(SE(D$lin_mean))),
+    sprintf("$%s ($%s)", d0(D$lin_educ[ed_lv, "income"]), d0(D$lin_educ[ed_lv, "se"]))),
+  `ACS replicate design (SE)` = c(sprintf("$%s ($%s)", d0(ov_mean), d0(ov_se)),
+    sprintf("$%s ($%s)", d0(em$income), d0(em$se))),
+  check.names = FALSE)
+kable(srs_tab, format = "latex", booktabs = TRUE, row.names = FALSE, longtable = FALSE, align = "lrrr",
+      caption = "Mean household income and its standard error under three analyses: unweighted (naive SRS), weighted with linearization ignoring strata and clusters, and the full ACS replicate design.") |>
+  kable_styling(latex_options = c("HOLD_position", "scale_down"), font_size = 9)
+```
+
+Ignoring the design changes both the estimates and their precision (Table 7). The unweighted mean (\$`r d0(D$unw["mean"])`) overstates the weighted mean by \$`r d0(D$unw["mean"] - ov_mean)` (`r pct(D$unw["mean"] / ov_mean - 1)`), and the unweighted median (\$`r d0(D$unw["median"])`) overstates the weighted one by \$`r d0(D$unw["median"] - ov_med)`. The direction makes sense: higher-income, more-educated households respond at higher rates, and the weights, through the CAPI subsampling factor and non-response adjustment, give more weight to the lower-income households that are harder to reach. The naive SRS standard error (\$`r d0(D$srs_se)`) is `r pct(1 - D$srs_se / ov_se, 0)` smaller than the replicate SE, so a naive analysis would report confidence intervals that are too narrow.
+
+## Design effects and effective sample size
+
+The design effect of the overall mean is `r f2(ov_deff)`: the ACS design gives the precision of a simple random sample of about `r d0(prep$n25 / ov_deff)` households rather than `r d0(prep$n25)`, a loss of `r pct(1 - 1 / ov_deff, 0)` of the nominal information. The design effects in Table 2 range from `r f2(min(deff_ed))` (`r ed_lab[which.min(deff_ed)]`) to `r f2(max(deff_ed))` (`r ed_lab[which.max(deff_ed)]`). The largest design effect belongs to the group with the most variable weights: households without a diploma are the most likely to need CAPI follow-up, which multiplies their weights by the subsampling factor, and unequal weights inflate variance by roughly $1 + \mathrm{CV}^2$ of the weights. Even so, every effective sample size exceeds `r d0(floor(min(neff_ed) / 1000) * 1000)`, which is ample for our comparisons.
+
+## Replicate weights versus linearization
+
+The middle column of Table 7 uses the full-sample weights with Taylor linearization (`svydesign(ids = ~1, weights = ~WGTP)`), which treats households as independently selected with unequal probabilities and ignores the strata and the systematic selection. Its point estimates equal the replicate ones, since both use `WGTP`. Its standard errors differ: for the overall mean it gives \$`r d0(SE(D$lin_mean))` against the replicate \$`r d0(ov_se)`, and by education group it understates the SE for the least-educated households and overstates it for graduate-degree households. Replication is necessary here for two reasons. First, the PUMS does not release strata or PSUs, for confidentiality, so a correct linearization design cannot be specified. Second, the replicate weights carry the effect of every weighting step, including calibration to population controls, which generally reduces variance for characteristics related to the controls; a weights-only linearization cannot reflect it. Replication also handles medians and other non-smooth statistics directly.
+
+## Model diagnostics and an interaction term
+
+```{r fig-diag, fig.height=2.9, fig.cap="Diagnostics for model M3, using a weighted random draw of 20,000 households. Left: residuals against fitted values. Right: partial residuals for age with the fitted quadratic (line) and a loess smooth (dashed)."}
+p_a <- ggplot(DG, aes(fit, res)) + geom_point(alpha = 0.08, size = 0.4) +
+  geom_hline(yintercept = 0, colour = "#c55a11") +
+  geom_smooth(method = "loess", se = FALSE, colour = "#1f4e79", linewidth = 0.6, span = 0.5) +
+  labs(x = "Fitted log income", y = "Residual") + theme_minimal(base_size = 9)
+ag <- data.table(age = 25:95)
+ag[, q := cf("M3", "AGEP") * age + cf("M3", "I(AGEP^2)") * age^2]
+p_b <- ggplot(DG, aes(age, pres_age)) + geom_point(alpha = 0.05, size = 0.4) +
+  geom_smooth(method = "loess", se = FALSE, colour = "#1f4e79", linetype = "dashed", linewidth = 0.6) +
+  geom_line(data = ag, aes(age, q + mean(DG$pres_age) - mean(ag$q)), colour = "#c55a11", linewidth = 0.7) +
+  labs(x = "Householder age", y = "Partial residual (log income)") + theme_minimal(base_size = 9)
+if (gridExtra_ok) gridExtra::grid.arrange(p_a, p_b, ncol = 2) else { print(p_a); print(p_b) }
+```
+
+Figure 4 checks model M3. The residuals are centred on zero over almost all of the fitted range, but they have a long lower tail: a minority of households with very low positive incomes (for example, retirees with little cash income) sit far below their predicted value, so the log model fits the middle of the distribution better than the bottom. At the highest fitted values (above about 12.5 on the log scale, the largest and most educated households) the smooth bends downward, so the additive model over-predicts income for the few households it expects to be richest; the household-size term, which is linear, is the likely source, and a model with a capped or categorical household size would fix it. The age quadratic and the loess smooth of the partial residuals almost coincide across the whole age range, so the quadratic form for age is adequate. Point estimates of a survey regression do not need normal errors, and the replicate SEs do not assume constant variance, so these departures affect efficiency and interpretation more than validity.
+
+**Education $\times$ region interaction.** Allowing the education coefficients to differ by region improves the model significantly ($F$ = `r f2(G$inter$wald["F"])` on `r G$inter$wald["df"]` and `r G$inter$wald["ddf"]` df, $p$ `r pv(G$inter$wald["p"])`). The adjusted bachelor's premium over HS/GED is `r f2(prem_r["Northeast"], 0)`% in the Northeast, `r f2(prem_r["Midwest"], 0)`% in the Midwest, `r f2(prem_r["South"], 0)`% in the South and `r f2(prem_r["West"], 0)`% in the West. The regional differences are real but modest next to the premium itself, which is large everywhere, so we keep the additive M3 as our main model.
+
+## Item non-response and imputation
+
+```{r tab-imp}
+imp <- D$imp_educ[ed_lv, ]
+noimp <- G$noimp$coef; full <- G$M3$coef
+er_rows <- c("educLess than HS", "educSome college/assoc", "educBachelor's", "educGraduate/prof")
+tab8 <- data.frame(Education = ed_lab,
+  `Income imputed (SE)` = sprintf("%s (%.2f)", pct(imp[, 2]), 100 * imp$se),
+  `M3 premium, all households` = c("", sprintf("%+.1f%%", pct_eff(full[er_rows, 1])))[c(2, 1, 3, 4, 5)],
+  `M3 premium, no imputed values` = c("", sprintf("%+.1f%%", pct_eff(noimp[er_rows, 1])))[c(2, 1, 3, 4, 5)],
+  check.names = FALSE)
+tab8[2, 3:4] <- "(reference)"
+kable(tab8, format = "latex", booktabs = TRUE, row.names = FALSE, longtable = FALSE, align = "lrrr",
+      caption = sprintf("Share of householders 25+ with imputed household income, and the adjusted income difference relative to HS/GED from model M3 fitted to all households and to the %s households with neither income nor education imputed.", d0(prep$n_noimp_pos))) |>
+  kable_styling(latex_options = "HOLD_position", font_size = 9)
+```
+
+The ACS has little unit non-response in the published data, because non-interviews are handled by the weights, but item non-response for income is substantial and uneven. Table 8 shows that household income was imputed for `r pct(imp[1, 2], 0)` of households headed by someone without a diploma but only `r pct(imp[5, 2], 0)` of graduate-degree households. Hot-deck imputation assigns a missing income from a similar respondent, which tends to pull imputed values toward the middle of their group and can blur differences between groups. When we refit M3 using only households with no imputed income or education, every education gap becomes larger: the bachelor's premium rises from `r sprintf("%.0f%%", pct_eff(full["educBachelor's", 1]))` to `r sprintf("%.0f%%", pct_eff(noimp["educBachelor's", 1]))`, and the gap for householders without a diploma from `r sprintf("%.0f%%", pct_eff(full["educLess than HS", 1]))` to `r sprintf("%.0f%%", pct_eff(noimp["educLess than HS", 1]))`. Respondents who answer the income question are not a random subset, so this restricted model is not unbiased either; but the comparison suggests that imputation, if anything, makes our main estimates of the education gap conservative.
+
+# Discussion (Task 7)
+
+**Findings.** In 2024, household income in the United States rose steeply with the householder's education. The median household headed by a bachelor's-degree holder had `r f2(med["Bachelor's"] / med["HS/GED"])` times the income of a high-school-headed household, and a graduate degree `r f2(med["Graduate/prof"] / med["HS/GED"])` times. The gap is present in every region and every model. After adjusting for age, race/ethnicity, sex, region and household size, a bachelor's degree is still associated with `r f2(pct_eff(cf("M3", "educBachelor's")), 0)`% higher household income than a high school diploma, and education explains more of the variation in log income than any other factor we considered. Adding occupation lowers that premium by about `r pct(occ_share, 0)`, so a substantial part of it runs through the jobs that degrees lead to.
+
+**Inequality and social stratification.** Education sorts households into very different economic positions, and those positions are geographically concentrated: the states with the most college graduates are also the richest, and the adjusted bachelor's premium is largest in the `r names(which.max(prem_r))` (`r f2(max(prem_r), 0)`%) and smallest in the `r names(which.min(prem_r))` (`r f2(min(prem_r), 0)`%). Race and sex gaps remain large even among householders with the same education, age, region and household size, a reminder that education alone does not equalise household income. Because larger households earn more, single-person and single-parent households headed by someone without a degree combine both disadvantages.
+
+**Limitations.** (1) *Associations, not effects.* The ACS cannot separate the effect of schooling from ability, family background or other unmeasured factors correlated with education. (2) *Household-level outcome.* We attribute household income to the householder's education, but other members' education and earnings contribute; a person-level analysis of earnings would complement ours. (3) *Item non-response.* About `r pct(prep$imp_inc, 0)` of household incomes are imputed, at very different rates by education; our sensitivity analysis suggests this understates the gaps. (4) *Coverage and unit non-response.* The frame excludes people outside housing units, and the weights correct non-response only for characteristics used in weighting; any remaining non-response bias related to income would carry over. (5) *Measurement.* Income is self-reported for the past 12 months, and its components are topcoded in the PUMS, which compresses the top of the distribution and slightly lowers means for the most educated groups. (6) *Sampling error and design.* The PUMS is a subsample of the ACS, and the replicate weights give approximate, not exact, standard errors; with only 80 replicates, design-based tests have about 50–80 denominator degrees of freedom. (7) *Model form.* Residuals show a heavy lower tail, so effects at the bottom of the distribution are less well described than at the median.
+
+**Policy implications.** Programs that raise degree completion, such as need-based aid and support for community-college transfer, target the factor with the largest association with household income. Because the HS/GED median has barely grown in real terms (Scherer and King, 2025), policy should not rely on degrees alone: apprenticeships and credentials tied to well-paid occupations address the part of the premium that runs through jobs, and the large race and sex gaps among households with the same education call for policies in the labour market itself. For community development, the state map suggests directing education and workforce investment to the South-Central and Appalachian states, which combine the lowest incomes with the lowest degree attainment.
+
+# References
+
+* Bureau of Labor Statistics (2025). *Unemployment rates and earnings by educational attainment.* U.S. Department of Labor.
+* Lumley, T. (2024). *survey: analysis of complex survey samples.* R package.
+* Scherer, Z., and King, M. D. (2025). *Income gap between householders with college degrees and those without.* U.S. Census Bureau.
+* U.S. Census Bureau (2020). *Understanding and Using the American Community Survey Public Use Microdata Sample Files: What Data Users Need to Know*, Chapter 5.
+* U.S. Census Bureau (2024). *American Community Survey Design and Methodology*, Chapters 4 (sample design) and 11 (weighting and estimation).
+* U.S. Census Bureau (2025a). *2024 ACS 1-year PUMS record counts* and *PUMS technical documentation.*
+* U.S. Census Bureau (2025b). *Understanding the 2024 American Community Survey 1-year estimates.*
+
+\newpage
+\appendix
+
+# Appendix: complete R code
+
+The report is a single R Markdown file; every number, table and figure above is produced by the code below when the file is knitted. The chunk `build-extract` reads the raw PUMS files and is run once (set `params$build_extract = TRUE`); knitting then reads the extract it writes. Analyses used R `r getRversion()` with `survey` `r packageVersion("survey")` and `data.table` `r packageVersion("data.table")`.
+
+```{r appendix-code, ref.label=setdiff(knitr::all_labels(), c("appendix-code", "appendix-states")), echo=TRUE, eval=FALSE}
+```
+
+## State estimates
+
+```{r appendix-states}
+st_out <- st[order(name), .(State = name, `Median income` = paste0("$", d0(med)),
+                            SE = paste0("$", d0(med_se)), `Bachelor's+` = pct(ba))]
+kable(st_out, format = "latex", booktabs = TRUE, row.names = FALSE, longtable = TRUE, align = "lrrr",
+      caption = "Weighted median household income and share of householders with a bachelor's degree or higher, by state, householders 25+, 2024.") |>
+  kable_styling(latex_options = c("HOLD_position", "repeat_header"), font_size = 8)
+```
