@@ -12,6 +12,7 @@ fontsize: 11pt
 geometry: margin=1in
 header-includes:
   - \usepackage{booktabs}
+  - \usepackage{xurl}
   - \usepackage{longtable}
   - \usepackage{array}
   - \usepackage{float}
@@ -591,15 +592,23 @@ The ACS has little unit non-response in the published data, because non-intervie
 
 **Policy implications.** Programs that raise degree completion, such as need-based aid and support for community-college transfer, target the factor with the largest association with household income. Because the HS/GED median has barely grown in real terms (Scherer and King, 2025), policy should not rely on degrees alone: apprenticeships and credentials tied to well-paid occupations address the part of the premium that runs through jobs, and the large race and sex gaps among households with the same education call for policies in the labour market itself. For community development, the state map suggests directing education and workforce investment to the South-Central and Appalachian states, which combine the lowest incomes with the lowest degree attainment.
 
+# Self-Critique
+
+**Challenges.** The hardest part was getting the data into a usable form. The 2024 PUMS household and person files are large, so we built a householder-level extract once and worked from that. We also had to set up the design differently from most class examples: the PUMS does not release strata or PSUs, so all of our standard errors come from the 80 replicate weights rather than a stratified or clustered design. Finally, the proposal feedback changed our plan. We added household size as a confounder and switched from ranking predictors by Wald F statistics to ranking them by the drop in weighted $R^2$.
+
+**What we would change.** We would fix the analysis sample and the outcome scale earlier, since changing them meant rerunning every table. We would also add a person-level analysis of earnings, because the household outcome mixes in the education and earnings of other household members.
+
+**Advice for future students.** Get the survey design object working on a small extract before building anything else, and check your weighted totals against published Census figures to catch mistakes early. Read the documentation on imputation and topcoding, since both affect how the results should be read. And take the proposal feedback seriously; the changes it led to made our report stronger.
+
 # References
 
-* Bureau of Labor Statistics (2025). *Unemployment rates and earnings by educational attainment.* U.S. Department of Labor.
-* Lumley, T. (2024). *survey: analysis of complex survey samples.* R package.
-* Scherer, Z., and King, M. D. (2025). *Income gap between householders with college degrees and those without.* U.S. Census Bureau.
-* U.S. Census Bureau (2020). *Understanding and Using the American Community Survey Public Use Microdata Sample Files: What Data Users Need to Know*, Chapter 5.
-* U.S. Census Bureau (2024). *American Community Survey Design and Methodology*, Chapters 4 (sample design) and 11 (weighting and estimation).
-* U.S. Census Bureau (2025a). *2024 ACS 1-year PUMS record counts* and *PUMS technical documentation.*
-* U.S. Census Bureau (2025b). *Understanding the 2024 American Community Survey 1-year estimates.*
+* Bureau of Labor Statistics (2025). *Unemployment rates and earnings by educational attainment.* U.S. Department of Labor. <https://www.bls.gov/emp/chart-unemployment-earnings-education.htm> (accessed December 2026).
+* Lumley, T. (2024). *survey: analysis of complex survey samples.* R package. <https://CRAN.R-project.org/package=survey> (accessed December 2026).
+* Scherer, Z., and King, M. D. (2025). *Income gap between householders with college degrees and those without.* U.S. Census Bureau. <https://www.census.gov/library/stories/2025/09/education-and-income.html> (accessed December 2026).
+* U.S. Census Bureau (2020). *Understanding and Using the American Community Survey Public Use Microdata Sample Files: What Data Users Need to Know*, Chapter 5. <https://www.census.gov/programs-surveys/acs/library/handbooks/pums.html> (accessed December 2026).
+* U.S. Census Bureau (2024). *American Community Survey Design and Methodology*, Chapters 4 (sample design) and 11 (weighting and estimation). <https://www.census.gov/programs-surveys/acs/methodology/design-and-methodology.html> (accessed December 2026).
+* U.S. Census Bureau (2025a). *2024 ACS 1-year PUMS record counts* and *PUMS technical documentation.* Data files: <https://www2.census.gov/programs-surveys/acs/data/pums/2024/1-Year/>; documentation: <https://www.census.gov/programs-surveys/acs/microdata/documentation.html> (accessed December 2026).
+* U.S. Census Bureau (2025b). *Understanding the 2024 American Community Survey 1-year estimates.* <https://www.census.gov/newsroom/blogs/random-samplings/2025/09/acs-1-year-estimates.html> (accessed December 2026).
 
 \newpage
 \appendix
